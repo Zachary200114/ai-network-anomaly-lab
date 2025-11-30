@@ -1,0 +1,17 @@
+version: "3.9"
+
+services:
+  backend:
+    build: ./backend
+    container_name: anomaly-backend
+    ports:
+      - "8000:8000"
+
+  traffic-gen:
+    build: ./traffic-gen
+    container_name: traffic-gen
+    depends_on:
+      - backend
+    environment:
+      - BACKEND_URL=http://backend:8000/ingest
+
