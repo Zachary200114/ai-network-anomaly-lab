@@ -24,11 +24,18 @@ a:hover {
 
 body {
   margin: 0;
-  display: flex;
-  place-items: center;
   min-width: 320px;
   min-height: 100vh;
 }
+
+#root { width: 100%; }
+* { box-sizing: border-box; }
+.traffic-controls button { color: #fff; background: #1e1e1e; border-color: #555; }
+.traffic-controls button:disabled { opacity: .5; cursor: default; }
+.flow-form { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; margin: 15px 0; }
+.flow-form label { display: grid; gap: 5px; font-size: 13px; }
+.flow-form input, .flow-form select { padding: 8px; border: 1px solid #555; background: #1e1e1e; color: #fff; border-radius: 4px; max-width: 155px; font: inherit; }
+@media (max-width: 500px) { h1 { overflow-wrap: break-word; } }
 
 h1 {
   font-size: 3.2em;

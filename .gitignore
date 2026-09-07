@@ -1,0 +1,13 @@
+.venv/
+venv/
+.pytest_cache/
+.DS_Store
+.vercel/
+node_modules/
+web-dashboard/node_modules/
+web-dashboard/dist/
+__pycache__/
+*.pyc
+*.db
+.env*
+.vercel

@@ -2,6 +2,10 @@
 
 Full-Stack Cybersecurity + Machine Learning Project (FastAPI, React, Docker, SQLite)
 
+**[Open the live dashboard](https://ai-network-anomaly-lab.vercel.app/)**
+
+The hosted dashboard runs real FastAPI/Isolation Forest inference. Generate normal traffic to build a baseline, then submit port probes, high-volume flows, or your own flow parameters. Visitor history is retained in the browser; the original Docker/SQLite lab is still available below. See [hosted deployment and API details](./HOSTED-DEMO.md).
+
 This project is a real-time network anomaly detection lab designed to demonstrate how modern SOC (Security Operations Center) systems ingest traffic, detect anomalies using machine learning, and visualize the results through an interactive dashboard. The system simulates network flows, applies ML-based anomaly scoring, and displays analytics using a custom React + Vite frontend.
 
 ---

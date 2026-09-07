@@ -1,0 +1,12 @@
+.venv
+**/venv
+**/.venv
+**/.DS_Store
+.pytest_cache
+**/node_modules
+**/dist
+**/__pycache__
+**/*.db
+**/.env*
+Screenshots
+tests

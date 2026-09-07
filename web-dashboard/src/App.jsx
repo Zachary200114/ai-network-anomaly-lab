@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import axios from "axios";
 import {
   ResponsiveContainer,
@@ -13,36 +13,97 @@ import {
   Legend,
 } from "recharts";
 
+const HOSTED_DEMO = import.meta.env.MODE === "hosted";
+
 function App() {
-  const [alerts, setAlerts] = useState([]);
-  const [events, setEvents] = useState([]);
+  const [localEvents, setLocalEvents] = useState([]);
+  const [localAlerts, setLocalAlerts] = useState([]);
+  const [history, setHistory] = useState(() => {
+    if (!HOSTED_DEMO) return [];
+    try {
+      const saved = JSON.parse(localStorage.getItem("anomaly-lab-history-v2") || "[]");
+      return Array.isArray(saved) ? saved.filter(e => e && Number.isFinite(e.score) && Number.isFinite(e.created_at) && Number.isInteger(e.id)).slice(-200) : [];
+    } catch { return []; }
+  });
   const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [status, setStatus] = useState("");
+  const [flow, setFlow] = useState({ src: "frontend", dst: "api", dst_port: 5000, bytes_sent: 1500 });
+  const historyRef = useRef(history);
+  const busyRef = useRef(false);
 
-  const backendBase = "http://localhost:8000";
+  const backendBase = import.meta.env.VITE_API_BASE || (HOSTED_DEMO ? "/api" : "http://localhost:8000");
+  const events = HOSTED_DEMO ? history.slice(-20).reverse() : localEvents;
+  const alerts = HOSTED_DEMO ? history.filter(e => e.is_anomaly).slice(-20).reverse() : localAlerts;
 
+  // Default development/build mode still consumes the original Docker API.
   useEffect(() => {
-    async function fetchData() {
+    if (HOSTED_DEMO) return;
+    const controller = new AbortController();
+    async function refresh() {
       try {
-        const alertsRes = await axios.get(
-          backendBase + "/alerts?limit=20"
-        );
-        const eventsRes = await axios.get(
-          backendBase + "/events?limit=20"
-        );
-
-        setAlerts(alertsRes.data);
-        setEvents(eventsRes.data);
-        setError("");
-      } catch (e) {
-        setError("Failed to reach backend at " + backendBase);
+        const [eventResponse, alertResponse] = await Promise.all([
+          axios.get(`${backendBase}/events?limit=20`, { signal: controller.signal }),
+          axios.get(`${backendBase}/alerts?limit=20`, { signal: controller.signal }),
+        ]);
+        if (!controller.signal.aborted) {
+          setLocalEvents(eventResponse.data);
+          setLocalAlerts(alertResponse.data);
+          setError("");
+        }
+      } catch {
+        if (!controller.signal.aborted) setError(`Failed to reach backend at ${backendBase}`);
       }
     }
+    refresh();
+    const interval = setInterval(refresh, 3000);
+    return () => { controller.abort(); clearInterval(interval); };
+  }, [backendBase]);
 
-    fetchData();
-    const id = setInterval(fetchData, 3000);
+  useEffect(() => {
+    if (!HOSTED_DEMO) return;
+    historyRef.current = history;
+    try { localStorage.setItem("anomaly-lab-history-v2", JSON.stringify(history)); } catch { /* In-memory history remains available. */ }
+  }, [history]);
 
-    return () => clearInterval(id);
-  }, []);
+  const ingest = useCallback(async (path, parameters) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const recent = historyRef.current;
+      const response = await axios.post(`${backendBase}/${path}`, {
+        ...parameters,
+        history: recent.map(({ src, dst, dst_port, bytes_sent }) => ({ src, dst, dst_port, bytes_sent })),
+      }, { timeout: 55000 });
+      const start = recent.at(-1)?.id || 0;
+      const scored = response.data.events.map((event, index) => ({ ...event, id: start + index + 1 }));
+      const next = [...recent, ...scored].slice(-200);
+      historyRef.current = next;
+      setHistory(next);
+      setStatus(response.data.model_active
+        ? `${scored.length} flows scored using Isolation Forest trained on ${response.data.training_events} recent flows, plus the original rule checks.`
+        : `${scored.length} flows scored using rules. Isolation Forest starts on the next batch once at least 10 flows are in history.`);
+    } catch (err) {
+      setRunning(false);
+      setError(err.response?.status === 422 ? "Check your flow fields: choose a listed node, a port from 1–65535 and bytes from 0–10,000,000." : "The scoring service could not be reached. Please try again in a moment.");
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }, [backendBase]);
+
+  const generate = useCallback((scenario, count = 12) => ingest("generate", {
+    scenario, count, seed: crypto.getRandomValues(new Uint32Array(1))[0],
+  }), [ingest]);
+
+  useEffect(() => {
+    if (!running) return;
+    const interval = setInterval(() => generate("mixed", 7), 4000);
+    return () => clearInterval(interval);
+  }, [running, generate]);
 
   const totalEvents = events.length;
   const totalAlerts = alerts.length;
@@ -50,7 +111,7 @@ function App() {
   // ---------------- CHART DATA ----------------
 
   // 1) Timeline: bytes + anomalies
-  const timelineData = events.map((e, index) => ({
+  const timelineData = [...events].reverse().map((e, index) => ({
     idx: index + 1,
     bytes: e.bytes_sent,
     anomaly: e.is_anomaly ? 1 : 0,
@@ -68,7 +129,7 @@ function App() {
   }));
 
   // 3) ML score chart
-  const scoreData = events.map((e, index) => ({
+  const scoreData = [...events].reverse().map((e, index) => ({
     idx: index + 1,
     score: e.score,
   }));
@@ -109,12 +170,39 @@ function App() {
 
       {error && <p style={{ color: "red", fontWeight: "bold" }}>{error}</p>}
 
+      {HOSTED_DEMO && <div className="traffic-controls" style={{ marginBottom: "25px" }}>
+        <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+          <button disabled={busy} onClick={() => generate("normal")}>Generate normal traffic</button>
+          <button disabled={busy} onClick={() => generate("port_probe", 6)}>Generate port probes</button>
+          <button disabled={busy} onClick={() => generate("high_volume", 4)}>Generate high-volume flows</button>
+          <button disabled={busy && !running} onClick={() => {
+            setRunning(!running);
+            if (!running) generate(historyRef.current.length < 10 ? "normal" : "mixed", 12);
+          }}>{running ? "Pause traffic" : "Start mixed traffic"}</button>
+          <button disabled={busy || !history.length} onClick={() => {
+            setRunning(false); historyRef.current = []; setHistory([]); setStatus("History cleared.");
+          }}>Clear history</button>
+        </div>
+        <p style={{ fontSize: "13px", color: "#bbb", marginBottom: "8px" }}>Traffic inputs are generated, as in the original Docker lab. Scoring runs live on the server; your latest 200 events are kept in this browser.</p>
+        <p style={{ fontSize: "13px", color: "#82ca9d", minHeight: "20px", marginTop: 0 }} aria-live="polite">{busy ? "Scoring flows…" : status}</p>
+        <details>
+          <summary style={{ cursor: "pointer" }}>Submit a custom flow</summary>
+          <form className="flow-form" onSubmit={event => { event.preventDefault(); ingest("ingest", { flow }); }}>
+            {[["src", "Source"], ["dst", "Destination"]].map(([field, label]) => <label key={field}>{label}<select value={flow[field]} onChange={event => setFlow({ ...flow, [field]: event.target.value })}>{["frontend", "api", "db", "mgmt", "attacker"].map(node => <option key={node}>{node}</option>)}</select></label>)}
+            <label>Destination port<input required type="number" min="1" max="65535" value={flow.dst_port} onChange={event => setFlow({ ...flow, dst_port: Number(event.target.value) })} /></label>
+            <label>Bytes sent<input required type="number" min="0" max="10000000" value={flow.bytes_sent} onChange={event => setFlow({ ...flow, bytes_sent: Number(event.target.value) })} /></label>
+            <button disabled={busy}>Ingest flow</button>
+          </form>
+        </details>
+      </div>}
+
       {/* Stats */}
       <div
         style={{
           display: "flex",
           gap: "20px",
           marginBottom: "30px",
+          flexWrap: "wrap",
         }}
       >
         <Card title="Total Events (last 20)" value={totalEvents} />
@@ -135,11 +223,12 @@ function App() {
             <LineChart data={timelineData}>
               <CartesianGrid stroke="#444" strokeDasharray="3 3" />
               <XAxis dataKey="idx" />
-              <YAxis />
-              <Tooltip />
+              <YAxis yAxisId="bytes" />
+              <YAxis yAxisId="anomaly" orientation="right" domain={[0, 1]} ticks={[0, 1]} />
+              <Tooltip contentStyle={{ backgroundColor: "#1e1e1e", borderColor: "#555", color: "#fff" }} />
               <Legend />
-              <Line type="monotone" dataKey="bytes" stroke="#82ca9d" dot={false} name="Bytes" />
-              <Line type="monotone" dataKey="anomaly" stroke="#ff4d4f" dot name="Anomaly (1=yes)" />
+              <Line yAxisId="bytes" type="monotone" dataKey="bytes" stroke="#82ca9d" dot={false} name="Bytes" />
+              <Line yAxisId="anomaly" type="stepAfter" dataKey="anomaly" stroke="#ff4d4f" dot name="Anomaly (1=yes)" />
             </LineChart>
           </ResponsiveContainer>
         </ChartBox>
@@ -150,9 +239,9 @@ function App() {
               <CartesianGrid stroke="#444" strokeDasharray="3 3" />
               <XAxis dataKey="src" />
               <YAxis />
-              <Tooltip />
+              <Tooltip contentStyle={{ backgroundColor: "#1e1e1e", borderColor: "#555", color: "#fff" }} />
               <Legend />
-              <Bar dataKey="count" name="Events" />
+              <Bar dataKey="count" name="Events" fill="#82ca9d" />
             </BarChart>
           </ResponsiveContainer>
         </ChartBox>
@@ -165,7 +254,7 @@ function App() {
             <CartesianGrid stroke="#444" strokeDasharray="3 3" />
             <XAxis dataKey="idx" />
             <YAxis />
-            <Tooltip />
+            <Tooltip contentStyle={{ backgroundColor: "#1e1e1e", borderColor: "#555", color: "#fff" }} />
             <Legend />
             <Line
               type="monotone"
@@ -195,6 +284,8 @@ function App() {
           style={{
             display: "flex",
             justifyContent: "space-around",
+            flexWrap: "wrap",
+            gap: "10px",
             marginBottom: "10px",
             fontSize: "14px",
           }}
@@ -253,6 +344,7 @@ function App() {
       ) : (
         <EventTable data={events} />
       )}
+      {HOSTED_DEMO && <p style={{ color: "#aaa", fontSize: "12px" }}>During the first 10 history events, the engine uses rules only (score 0 or 1). Subsequent scores use the original Isolation Forest severity transform; a higher score is more unusual, not an attack probability. Hover an anomaly result for detection reasons. <a href="/api/docs" target="_blank" rel="noreferrer">API documentation</a></p>}
     </div>
   );
 }
@@ -281,8 +373,8 @@ function ChartBox({ title, children }) {
     <div
       style={{
         flex: 1,
-        minWidth: "300px",
-        height: "250px",
+        minWidth: "min(300px, 100%)",
+        height: "300px",
         border: "1px solid #555",
         borderRadius: "8px",
         marginBottom: "30px",
@@ -291,13 +383,14 @@ function ChartBox({ title, children }) {
       }}
     >
       <h3>{title}</h3>
-      {children}
+      <div style={{ width: "100%", height: "220px" }}>{children}</div>
     </div>
   );
 }
 
 function EventTable({ data }) {
   return (
+    <div style={{ overflowX: "auto", maxWidth: "100%" }}>
     <table
       border="1"
       cellPadding="5"
@@ -323,13 +416,14 @@ function EventTable({ data }) {
             <td>{e.dst}</td>
             <td>{e.dst_port}</td>
             <td>{e.bytes_sent}</td>
-            <td>{e.is_anomaly ? "YES" : "no"}</td>
-            <td>{e.score}</td>
+            <td title={e.reasons?.join(" ") || "No detection rules or ML outlier flags."}>{e.is_anomaly ? "YES" : "no"}</td>
+            <td>{Number(e.score).toFixed(4)}</td>
             <td>{new Date(e.created_at * 1000).toLocaleTimeString()}</td>
           </tr>
         ))}
       </tbody>
     </table>
+    </div>
   );
 }
 
@@ -351,4 +445,3 @@ function NodeBox({ name, network }) {
 }
 
 export default App;
-
